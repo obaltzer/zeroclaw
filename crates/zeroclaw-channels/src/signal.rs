@@ -1,4 +1,5 @@
 use async_trait::async_trait;
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use futures_util::StreamExt;
 use reqwest::Client;
 use serde::Deserialize;
@@ -10,6 +11,7 @@ use uuid::Uuid;
 use zeroclaw_api::channel::{
     Channel, ChannelApprovalRequest, ChannelApprovalResponse, ChannelMessage, SendMessage,
 };
+use zeroclaw_api::media::MediaAttachment;
 
 const GROUP_TARGET_PREFIX: &str = "group:";
 
@@ -71,7 +73,17 @@ struct DataMessage {
     #[serde(rename = "groupInfo", default)]
     group_info: Option<GroupInfo>,
     #[serde(default)]
-    attachments: Option<Vec<serde_json::Value>>,
+    attachments: Option<Vec<SignalAttachment>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SignalAttachment {
+    #[serde(rename = "contentType", default)]
+    content_type: Option<String>,
+    #[serde(default)]
+    filename: Option<String>,
+    #[serde(default)]
+    id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -243,24 +255,92 @@ impl SignalChannel {
         Ok(parsed.get("result").cloned())
     }
 
+    async fn load_attachment(&self, attachment: &SignalAttachment) -> Option<MediaAttachment> {
+        let id = attachment.id.as_deref()?;
+        let result = match self
+            .rpc_request(
+                "getAttachment",
+                serde_json::json!({
+                    "account": &self.account,
+                    "id": id,
+                }),
+            )
+            .await
+        {
+            Ok(result) => result?,
+            Err(error) => {
+                tracing::warn!(attachment_id = id, %error, "Signal attachment read failed");
+                return None;
+            }
+        };
+
+        let Some(data) = result.get("data").and_then(|data| data.as_str()) else {
+            tracing::warn!(
+                attachment_id = id,
+                "Signal attachment response missing data"
+            );
+            return None;
+        };
+
+        let bytes = match BASE64.decode(data) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                tracing::warn!(attachment_id = id, %error, "Signal attachment base64 decode failed");
+                return None;
+            }
+        };
+
+        if bytes.is_empty() {
+            return None;
+        }
+
+        Some(MediaAttachment {
+            file_name: attachment
+                .filename
+                .as_deref()
+                .filter(|name| !name.is_empty())
+                .unwrap_or(id)
+                .to_string(),
+            data: bytes,
+            mime_type: attachment.content_type.clone(),
+        })
+    }
+
+    async fn load_attachments(&self, data_msg: &DataMessage) -> Vec<MediaAttachment> {
+        let Some(attachments) = data_msg.attachments.as_deref() else {
+            return Vec::new();
+        };
+
+        let mut media = Vec::new();
+        for attachment in attachments {
+            if let Some(loaded) = self.load_attachment(attachment).await {
+                media.push(loaded);
+            }
+        }
+        media
+    }
+
     /// Process a single SSE envelope, returning a ChannelMessage if valid.
-    fn process_envelope(&self, envelope: &Envelope) -> Option<ChannelMessage> {
+    async fn process_envelope(&self, envelope: &Envelope) -> Option<ChannelMessage> {
         // Skip story messages when configured
         if self.ignore_stories && envelope.story_message.is_some() {
             return None;
         }
 
         let data_msg = envelope.data_message.as_ref()?;
+        let text = data_msg.message.as_deref().unwrap_or_default();
+        let has_text = !text.is_empty();
+        let has_attachments = data_msg.attachments.as_ref().is_some_and(|a| !a.is_empty());
 
         // Skip attachment-only messages when configured
-        if self.ignore_attachments {
-            let has_attachments = data_msg.attachments.as_ref().is_some_and(|a| !a.is_empty());
-            if has_attachments && data_msg.message.is_none() {
-                return None;
-            }
+        if self.ignore_attachments && has_attachments && !has_text {
+            return None;
         }
 
-        let text = data_msg.message.as_deref().filter(|t| !t.is_empty())?;
+        if !has_text && !has_attachments {
+            return None;
+        }
+
         let sender = Self::sender(envelope)?;
 
         if !self.is_sender_allowed(&sender) {
@@ -285,6 +365,10 @@ impl SignalChannel {
                 )
                 .unwrap_or(u64::MAX)
             });
+        let attachments = self.load_attachments(data_msg).await;
+        if !has_text && attachments.is_empty() {
+            return None;
+        }
 
         Some(ChannelMessage {
             id: format!("sig_{timestamp}"),
@@ -295,7 +379,7 @@ impl SignalChannel {
             timestamp: timestamp / 1000, // millis → secs
             thread_ts: None,
             interruption_scope_id: None,
-            attachments: vec![],
+            attachments,
         })
     }
 }
@@ -399,7 +483,7 @@ impl Channel for SignalChannel {
                             match serde_json::from_str::<SseEnvelope>(&current_data) {
                                 Ok(sse) => {
                                     if let Some(ref envelope) = sse.envelope
-                                        && let Some(msg) = self.process_envelope(envelope)
+                                        && let Some(msg) = self.process_envelope(envelope).await
                                     {
                                         if let Some((token, response)) =
                                             crate::util::parse_approval_reply(&msg.content)
@@ -436,7 +520,7 @@ impl Channel for SignalChannel {
                 match serde_json::from_str::<SseEnvelope>(&current_data) {
                     Ok(sse) => {
                         if let Some(ref envelope) = sse.envelope
-                            && let Some(msg) = self.process_envelope(envelope)
+                            && let Some(msg) = self.process_envelope(envelope).await
                         {
                             if let Some((token, response)) =
                                 crate::util::parse_approval_reply(&msg.content)
@@ -533,6 +617,7 @@ impl Channel for SignalChannel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     fn make_channel() -> SignalChannel {
         SignalChannel::new(
@@ -569,6 +654,31 @@ mod tests {
             story_message: None,
             timestamp: Some(1_700_000_000_000),
         }
+    }
+
+    async fn start_attachment_rpc_server(bytes: &'static [u8]) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0_u8; 4096];
+            let _ = socket.read(&mut request).await.unwrap();
+            let body = serde_json::json!({
+                "jsonrpc": "2.0",
+                "result": {
+                    "data": BASE64.encode(bytes),
+                },
+                "id": "test",
+            })
+            .to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+        format!("http://{addr}")
     }
 
     #[test]
@@ -801,8 +911,8 @@ mod tests {
         assert_eq!(SignalChannel::sender(&env), Some("uuid-123".to_string()));
     }
 
-    #[test]
-    fn process_envelope_uuid_sender_dm() {
+    #[tokio::test]
+    async fn process_envelope_uuid_sender_dm() {
         let uuid = "a1b2c3d4-e5f6-7890-abcd-ef1234567890";
         let ch = SignalChannel::new(
             "http://127.0.0.1:8686".to_string(),
@@ -824,7 +934,7 @@ mod tests {
             story_message: None,
             timestamp: Some(1_700_000_000_000),
         };
-        let msg = ch.process_envelope(&env).unwrap();
+        let msg = ch.process_envelope(&env).await.unwrap();
         assert_eq!(msg.sender, uuid);
         assert_eq!(msg.reply_target, uuid);
         assert_eq!(msg.content, "Hello from privacy user");
@@ -834,8 +944,8 @@ mod tests {
         assert_eq!(target, RecipientTarget::Direct(uuid.to_string()));
     }
 
-    #[test]
-    fn process_envelope_uuid_sender_in_group() {
+    #[tokio::test]
+    async fn process_envelope_uuid_sender_in_group() {
         let uuid = "a1b2c3d4-e5f6-7890-abcd-ef1234567890";
         let ch = SignalChannel::new(
             "http://127.0.0.1:8686".to_string(),
@@ -859,7 +969,7 @@ mod tests {
             story_message: None,
             timestamp: Some(1_700_000_000_000),
         };
-        let msg = ch.process_envelope(&env).unwrap();
+        let msg = ch.process_envelope(&env).await.unwrap();
         assert_eq!(msg.sender, uuid);
         assert_eq!(msg.reply_target, "group:testgroup");
 
@@ -880,47 +990,119 @@ mod tests {
         assert_eq!(SignalChannel::sender(&env), None);
     }
 
-    #[test]
-    fn process_envelope_valid_dm() {
+    #[tokio::test]
+    async fn process_envelope_valid_dm() {
         let ch = make_channel();
         let env = make_envelope(Some("+1111111111"), Some("Hello!"));
-        let msg = ch.process_envelope(&env).unwrap();
+        let msg = ch.process_envelope(&env).await.unwrap();
         assert_eq!(msg.content, "Hello!");
         assert_eq!(msg.sender, "+1111111111");
         assert_eq!(msg.channel, "signal");
     }
 
-    #[test]
-    fn process_envelope_denied_sender() {
+    #[tokio::test]
+    async fn process_envelope_loads_attachment_bytes() {
+        let http_url = start_attachment_rpc_server(b"jpeg bytes").await;
+        let ch = SignalChannel::new(
+            http_url,
+            "+1234567890".to_string(),
+            None,
+            vec!["+1111111111".to_string()],
+            false,
+            false,
+        );
+        let env = Envelope {
+            source: Some("+1111111111".to_string()),
+            source_number: Some("+1111111111".to_string()),
+            data_message: Some(DataMessage {
+                message: Some("photo".to_string()),
+                timestamp: Some(1_700_000_000_000),
+                group_info: None,
+                attachments: Some(vec![SignalAttachment {
+                    content_type: Some("image/jpeg".to_string()),
+                    filename: None,
+                    id: Some("2OEsIBaBHJpnFhPx3Pyj.jpg".to_string()),
+                }]),
+            }),
+            story_message: None,
+            timestamp: Some(1_700_000_000_000),
+        };
+
+        let msg = ch.process_envelope(&env).await.unwrap();
+
+        assert_eq!(msg.attachments.len(), 1);
+        assert_eq!(msg.attachments[0].file_name, "2OEsIBaBHJpnFhPx3Pyj.jpg");
+        assert_eq!(msg.attachments[0].mime_type.as_deref(), Some("image/jpeg"));
+        assert_eq!(msg.attachments[0].data, b"jpeg bytes");
+    }
+
+    #[tokio::test]
+    async fn process_envelope_accepts_attachment_only_when_not_ignored() {
+        let http_url = start_attachment_rpc_server(b"image").await;
+        let ch = SignalChannel::new(
+            http_url,
+            "+1234567890".to_string(),
+            None,
+            vec!["+1111111111".to_string()],
+            false,
+            false,
+        );
+        let env = Envelope {
+            source: Some("+1111111111".to_string()),
+            source_number: Some("+1111111111".to_string()),
+            data_message: Some(DataMessage {
+                message: None,
+                timestamp: Some(1_700_000_000_000),
+                group_info: None,
+                attachments: Some(vec![SignalAttachment {
+                    content_type: Some("image/png".to_string()),
+                    filename: Some("photo.png".to_string()),
+                    id: Some("stored-photo.png".to_string()),
+                }]),
+            }),
+            story_message: None,
+            timestamp: Some(1_700_000_000_000),
+        };
+
+        let msg = ch.process_envelope(&env).await.unwrap();
+
+        assert_eq!(msg.content, "");
+        assert_eq!(msg.attachments.len(), 1);
+        assert_eq!(msg.attachments[0].file_name, "photo.png");
+        assert_eq!(msg.attachments[0].data, b"image");
+    }
+
+    #[tokio::test]
+    async fn process_envelope_denied_sender() {
         let ch = make_channel();
         let env = make_envelope(Some("+9999999999"), Some("Hello!"));
-        assert!(ch.process_envelope(&env).is_none());
+        assert!(ch.process_envelope(&env).await.is_none());
     }
 
-    #[test]
-    fn process_envelope_empty_message() {
+    #[tokio::test]
+    async fn process_envelope_empty_message() {
         let ch = make_channel();
         let env = make_envelope(Some("+1111111111"), Some(""));
-        assert!(ch.process_envelope(&env).is_none());
+        assert!(ch.process_envelope(&env).await.is_none());
     }
 
-    #[test]
-    fn process_envelope_no_data_message() {
+    #[tokio::test]
+    async fn process_envelope_no_data_message() {
         let ch = make_channel();
         let env = make_envelope(Some("+1111111111"), None);
-        assert!(ch.process_envelope(&env).is_none());
+        assert!(ch.process_envelope(&env).await.is_none());
     }
 
-    #[test]
-    fn process_envelope_skips_stories() {
+    #[tokio::test]
+    async fn process_envelope_skips_stories() {
         let ch = make_channel_with_group("dm");
         let mut env = make_envelope(Some("+1111111111"), Some("story text"));
         env.story_message = Some(serde_json::json!({}));
-        assert!(ch.process_envelope(&env).is_none());
+        assert!(ch.process_envelope(&env).await.is_none());
     }
 
-    #[test]
-    fn process_envelope_skips_attachment_only() {
+    #[tokio::test]
+    async fn process_envelope_skips_attachment_only() {
         let ch = make_channel_with_group("dm");
         let env = Envelope {
             source: Some("+1111111111".to_string()),
@@ -929,12 +1111,16 @@ mod tests {
                 message: None,
                 timestamp: Some(1_700_000_000_000),
                 group_info: None,
-                attachments: Some(vec![serde_json::json!({"contentType": "image/png"})]),
+                attachments: Some(vec![SignalAttachment {
+                    content_type: Some("image/png".to_string()),
+                    filename: None,
+                    id: None,
+                }]),
             }),
             story_message: None,
             timestamp: Some(1_700_000_000_000),
         };
-        assert!(ch.process_envelope(&env).is_none());
+        assert!(ch.process_envelope(&env).await.is_none());
     }
 
     #[test]
